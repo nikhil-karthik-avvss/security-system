@@ -1,313 +1,267 @@
 <!DOCTYPE html>
-<html>
-
+<html lang="en">
 <head>
-
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Smart Campus Surveillance Dashboard</title>
-
-<meta http-equiv="refresh" content="5">
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 
 <style>
-
 body{
-background:#0b0b0b;
-color:white;
-font-family:Arial;
-margin:0;
-padding:20px;
+  background:#0b0b0b;
+  color:white;
+  font-family:Arial,sans-serif;
+  margin:0;
+  padding:20px;
 }
 
-h1{
-color:#00ffcc;
+h1{ color:#00ffcc; }
+
+button{
+  margin-bottom:15px;
+  padding:8px 14px;
+  cursor:pointer;
 }
 
 .dashboard{
-display:grid;
-grid-template-columns:60% 40%;
-grid-gap:20px;
+  display:grid;
+  grid-template-columns:60% 40%;
+  grid-gap:20px;
 }
 
-.map-container{
-position:relative;
-}
+.map-container{ position:relative; }
 
 #campus-map{
-width:100%;
-border:2px solid #444;
+  display:block;
+  width:100%;
+  border:2px solid #444;
+  box-sizing:border-box;
 }
 
 .marker{
-position:absolute;
-width:14px;
-height:14px;
-border-radius:50%;
-transform:translate(-7px,-7px);
+  position:absolute;
+  width:14px;
+  height:14px;
+  border-radius:50%;
+  transform:translate(-50%,-50%);
 }
-
 .marker.high{
-background:red;
-box-shadow:0 0 15px red;
-animation:blink 1s infinite;
+  background:red;
+  box-shadow:0 0 15px red;
+  animation:blink 1s infinite;
 }
-
-.marker.medium{
-background:orange;
-}
-
-.marker.low{
-background:lime;
-}
+.marker.medium{ background:orange; }
+.marker.low{ background:lime; }
+.marker.unknown{ background:gray; }
 
 .heat{
-position:absolute;
-border-radius:50%;
-background:rgba(255,0,0,0.2);
-transform:translate(-50%,-50%);
+  position:absolute;
+  border-radius:50%;
+  background:rgba(255,0,0,0.2);
+  transform:translate(-50%,-50%);
+  pointer-events:none;
 }
 
 .anomaly{
-position:absolute;
-width:22px;
-height:22px;
-border-radius:50%;
-background:purple;
-box-shadow:0 0 20px purple;
-transform:translate(-50%,-50%);
-animation:pulse 1s infinite;
+  position:absolute;
+  width:22px;
+  height:22px;
+  border-radius:50%;
+  background:purple;
+  box-shadow:0 0 20px purple;
+  transform:translate(-50%,-50%);
+  animation:pulse 1s infinite;
 }
 
-@keyframes blink{
-0%{opacity:1;}
-50%{opacity:0.2;}
-100%{opacity:1;}
-}
-
-@keyframes pulse{
-0%{opacity:1;}
-50%{opacity:0.3;}
-100%{opacity:1;}
-}
+@keyframes blink{ 0%{opacity:1;} 50%{opacity:0.2;} 100%{opacity:1;} }
+@keyframes pulse{ 0%{opacity:1;} 50%{opacity:0.3;} 100%{opacity:1;} }
 
 .events{
-max-height:500px;
-overflow-y:auto;
+  max-height:80vh;
+  overflow-y:auto;
 }
 
 table{
-width:100%;
-border-collapse:collapse;
+  width:100%;
+  border-collapse:collapse;
 }
-
 th,td{
-padding:8px;
-border-bottom:1px solid #333;
+  padding:8px;
+  border-bottom:1px solid #333;
+  text-align:left;
 }
 
-.analytics{
-margin-top:20px;
-}
+.thumb{ height:36px; border-radius:3px; }
+
+.level-high{ color:#ff5050; font-weight:bold; }
+.level-medium{ color:orange; }
+.level-low{ color:lime; }
+
+.analytics{ margin-top:20px; }
 
 #alertBox{
-position:fixed;
-top:20px;
-right:20px;
-background:red;
-color:white;
-padding:15px;
-display:none;
-font-weight:bold;
+  position:fixed;
+  top:20px;
+  right:20px;
+  background:red;
+  color:white;
+  padding:15px;
+  display:none;
+  font-weight:bold;
+  z-index:100;
 }
 
+@media (max-width:900px){
+  .dashboard{ grid-template-columns:100%; }
+}
 </style>
-
 </head>
 
 <body>
 
 <h1>Smart Campus Surveillance Dashboard</h1>
 
-<div id="alertBox">HIGH THREAT DETECTED</div>
+<div id="alertBox" role="alert">HIGH THREAT DETECTED</div>
 
-<button onclick="startReplay()">Replay Intrusions</button>
+<button id="replayBtn" onclick="startReplay()">Replay Intrusions</button>
 
 <div class="dashboard">
 
 <div>
+  <div class="map-container">
+    <img src="/static/campus_map.jpg" id="campus-map" alt="Campus map">
 
-<div class="map-container">
+    {% for h in heatmap %}
+    <div class="heat" title="{{ h.zone }}: {{ h.count }} events"
+         style="left:{{ h.x }}%; top:{{ h.y }}%; width:{{ h.size }}%; aspect-ratio:1;"></div>
+    {% endfor %}
 
-<img src="/static/campus_map.jpg" id="campus-map">
+    {% for a in anomalies %}
+    <div class="anomaly" title="Anomaly: {{ a.zone }}"
+         style="left:{{ a.x }}%; top:{{ a.y }}%;"></div>
+    {% endfor %}
 
-{% for h in heatmap %}
+    {% for m in markers %}
+    <div class="marker {{ m.level|lower if m.level in ['HIGH','MEDIUM','LOW'] else 'unknown' }}"
+         title="{{ m.zone }} ({{ m.level }})"
+         style="left:{{ m.x }}%; top:{{ m.y }}%;"></div>
+    {% endfor %}
+  </div>
 
-<div class="heat"
-style="left:{{h.x}}px; top:{{h.y}}px;
-width:{{h.count*15}}px; height:{{h.count*15}}px;"></div>
-
-{% endfor %}
-
-{% for a in anomalies %}
-
-<div class="anomaly"
-style="left:{{a.x}}px; top:{{a.y}}px;"
-title="Anomaly {{a.zone}}"></div>
-
-{% endfor %}
-
-{% for m in markers %}
-
-<div class="marker {{m.level|lower}}"
-style="left:{{m.x}}px; top:{{m.y}}px;"></div>
-
-{% endfor %}
-
-</div>
-
-<div class="analytics">
-
-<h3>Intrusion Analytics</h3>
-
-<canvas id="zoneChart"></canvas>
-
-</div>
-
+  <div class="analytics">
+    <h3>Intrusion Analytics</h3>
+    <canvas id="zoneChart"></canvas>
+  </div>
 </div>
 
 <div class="events">
+  <h3>Recent Events</h3>
+  <table>
+    <tr>
+      <th>Time (UTC)</th>
+      <th>Zone</th>
+      <th>Threat</th>
+      <th>Level</th>
+      <th>Image</th>
+    </tr>
+    {% if events|length == 0 %}
+    <tr><td colspan="5">No events yet</td></tr>
+    {% endif %}
+    {% for e in events %}
+    <tr>
+      <td>{{ e[0] }}</td>
+      <td>{{ e[1] }}</td>
+      <td>{{ e[2] }}</td>
+      <td class="level-{{ e[3]|lower }}">{{ e[3] }}</td>
+      <td>
+        {% if e[4] %}
+        <a href="/evidence/{{ e[4] }}" target="_blank" rel="noopener">
+          <img class="thumb" src="/evidence/{{ e[4] }}" alt="Evidence image">
+        </a>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
 
-<h3>Recent Events</h3>
+  <h3>Top Intrusion Zones</h3>
+  <ul>
+    {% if zones|length == 0 %}
+    <li>No data yet</li>
+    {% endif %}
+    {% for i in range(zones|length) %}
+    <li>{{ zones[i] }} — {{ counts[i] }}</li>
+    {% endfor %}
+  </ul>
 
-<table>
-
-<tr>
-<th>Time</th>
-<th>Zone</th>
-<th>Threat</th>
-<th>Level</th>
-<th>Image</th>
-</tr>
-
-{% for e in events %}
-
-<tr>
-
-<td>{{e[0]}}</td>
-<td>{{e[1]}}</td>
-<td>{{e[2]}}</td>
-<td>{{e[3]}}</td>
-<td>{{e[4]}}</td>
-
-</tr>
-
-{% endfor %}
-
-</table>
-
-<h3>Top Intrusion Zones</h3>
-
-<ul>
-
-{% for i in range(zones|length) %}
-
-<li>{{ zones[i] }} — {{ counts[i] }}</li>
-
-{% endfor %}
-
-</ul>
-
-<h3>Anomaly Detection</h3>
-
-<ul>
-
-{% if anomalies|length == 0 %}
-
-<li>No anomalies detected</li>
-
-{% endif %}
-
-{% for a in anomalies %}
-
-<li>{{a.zone}} unusual activity ({{a.count}} events)</li>
-
-{% endfor %}
-
-</ul>
-
+  <h3>Anomaly Detection</h3>
+  <ul>
+    {% if anomalies|length == 0 %}
+    <li>No anomalies detected</li>
+    {% endif %}
+    {% for a in anomalies %}
+    <li>{{ a.zone }} unusual activity ({{ a.count }} events)</li>
+    {% endfor %}
+  </ul>
 </div>
 
 </div>
 
 <script>
+const zones = {{ zones|tojson }};
+const counts = {{ counts|tojson }};
 
-const zones={{zones|tojson}};
-const counts={{counts|tojson}};
-
-const ctx=document.getElementById('zoneChart').getContext('2d');
-
-new Chart(ctx,{
-type:'bar',
-data:{
-labels:zones,
-datasets:[{
-label:'Intrusions',
-data:counts,
-backgroundColor:'rgba(255,80,80,0.7)'
-}]
-}
-})
-
-const replayEvents={{replay|tojson}}
-
-function startReplay(){
-
-let i=0
-
-let map=document.querySelector(".map-container")
-
-let replayMarker=document.createElement("div")
-
-replayMarker.className="marker high"
-
-map.appendChild(replayMarker)
-
-let timer=setInterval(()=>{
-
-if(i>=replayEvents.length){
-
-clearInterval(timer)
-return
-
+if (window.Chart) {
+  new Chart(document.getElementById('zoneChart').getContext('2d'), {
+    type: 'bar',
+    data: {
+      labels: zones,
+      datasets: [{
+        label: 'Events',
+        data: counts,
+        backgroundColor: 'rgba(255,80,80,0.7)'
+      }]
+    },
+    options: { animation: false }
+  });
 }
 
-let e=replayEvents[i]
+const replayEvents = {{ replay|tojson }};
+let replaying = false;
 
-replayMarker.style.left=e.x+"px"
-replayMarker.style.top=e.y+"px"
-
-i++
-
-},1000)
-
+function startReplay() {
+  if (replaying || replayEvents.length === 0) return;
+  replaying = true;
+  let i = 0;
+  const map = document.querySelector(".map-container");
+  const marker = document.createElement("div");
+  marker.className = "marker high";
+  marker.style.zIndex = 10;
+  map.appendChild(marker);
+  const timer = setInterval(() => {
+    if (i >= replayEvents.length) {
+      clearInterval(timer);
+      marker.remove();
+      replaying = false;
+      return;
+    }
+    const e = replayEvents[i++];
+    marker.style.left = e.x + "%";
+    marker.style.top = e.y + "%";
+    marker.title = e.zone;
+  }, 1000);
 }
 
-const highMarkers=document.querySelectorAll(".marker.high")
+{% if alert %}
+const alertBox = document.getElementById("alertBox");
+alertBox.style.display = "block";
+setTimeout(() => { alertBox.style.display = "none"; }, 5000);
+{% endif %}
 
-if(highMarkers.length>0){
-
-let alertBox=document.getElementById("alertBox")
-
-alertBox.style.display="block"
-
-setTimeout(()=>{
-alertBox.style.display="none"
-},5000)
-
-}
-
+// Auto-refresh every 5 s, but never in the middle of a replay.
+setInterval(() => { if (!replaying) location.reload(); }, 5000);
 </script>
 
 </body>
-
 </html>

@@ -1,24 +1,54 @@
-import json
-import sqlite3
-import random
-import threading
-from datetime import datetime, timedelta
-import paho.mqtt.client as mqtt
-from flask import Flask, render_template
+"""Smart Campus Surveillance Dashboard.
 
-BROKER = "broker.hivemq.com"
-TOPIC = "ssn/campus/security"
+Sensor nodes publish JSON events over MQTT. This app stores them in SQLite and
+serves a dashboard (map, heatmap, analytics, anomaly detection, replay).
+"""
+import json
+import logging
+import os
+import random
+import sqlite3
+import threading
+from contextlib import closing
+
+import paho.mqtt.client as mqtt
+from flask import Flask, abort, jsonify, render_template, send_from_directory
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+BROKER = os.environ.get("MQTT_BROKER", "broker.hivemq.com")
+BROKER_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+TOPIC = os.environ.get("MQTT_TOPIC", "ssn/campus/security")
+MQTT_USERNAME = os.environ.get("MQTT_USERNAME")
+MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD")
+ENABLE_MQTT = os.environ.get("ENABLE_MQTT", "1") != "0"
+
+DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "security_events.db"))
+IMAGES_DIR = os.path.join(BASE_DIR, "images")
+
+# Zone coordinates are pixels on a map drawn MAP_WIDTH x MAP_HEIGHT wide.
+# They are converted to percentages so markers stay aligned at any display size.
+MAP_WIDTH = 950
+MAP_HEIGHT = round(MAP_WIDTH * 641 / 1503)  # campus_map.jpg is 1503x641
+
+LEVELS = {"LOW", "MEDIUM", "HIGH"}
+
+# Anomaly rule: at least ANOMALY_MIN_EVENTS in the last ANOMALY_WINDOW_MIN
+# minutes AND more than ANOMALY_SHARE of the zone's all-time events.
+ANOMALY_WINDOW_MIN = 10
+ANOMALY_MIN_EVENTS = 3
+ANOMALY_SHARE = 0.3
+
+# An alert banner is shown for HIGH events newer than this many seconds.
+ALERT_WINDOW_SEC = 60
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("security-system")
 
 app = Flask(__name__)
 
-conn = sqlite3.connect("security_events.db", check_same_thread=False)
-cur = conn.cursor()
-
-images = [
-"intruder1.jpg",
-"intruder2.jpg",
-"intruder3.jpg"
-]
+images = sorted(f for f in os.listdir(IMAGES_DIR) if f.lower().endswith((".jpg", ".jpeg", ".png"))) \
+    if os.path.isdir(IMAGES_DIR) else []
 
 ZONE_COORDS = {
 "CSE Department": (641,277),
@@ -84,197 +114,222 @@ ZONE_COORDS = {
 "Rear Gate": (29,333)
 }
 
-def init_db():
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS events(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-        zone TEXT,
-        motion INTEGER,
-        light INTEGER,
-        distance REAL,
-        sound INTEGER,
-        threat INTEGER,
-        level TEXT,
-        image TEXT
-    )
-    """)
-    conn.commit()
 
-def on_connect(client, userdata, flags, rc):
-    client.subscribe(TOPIC)
+def get_db():
+    """Open a new connection (SQLite connections must not be shared across threads)."""
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def init_db():
+    with closing(get_db()) as conn:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+            zone TEXT,
+            motion INTEGER,
+            light INTEGER,
+            distance REAL,
+            sound INTEGER,
+            threat INTEGER,
+            level TEXT,
+            image TEXT
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_zone ON events(zone)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp)")
+        conn.commit()
+
+
+def pct(zone):
+    """Map-relative position (percent) of a zone, or None if unknown."""
+    if zone not in ZONE_COORDS:
+        return None
+    x, y = ZONE_COORDS[zone]
+    return round(x / MAP_WIDTH * 100, 2), round(y / MAP_HEIGHT * 100, 2)
+
+
+def parse_event(payload):
+    """Validate an MQTT payload. Returns a dict or raises ValueError."""
+    try:
+        data = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("payload must be a JSON object")
+    try:
+        zone = str(data["zone"]).strip()
+        level = str(data["level"]).strip().upper()
+        event = {
+            "zone": zone,
+            "motion": int(data["motion"]),
+            "light": int(data["light"]),
+            "distance": float(data["distance"]),
+            "sound": int(data["sound"]),
+            "threat": int(data["threat"]),
+            "level": level,
+        }
+    except KeyError as exc:
+        raise ValueError(f"missing field {exc}") from exc
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"bad field value: {exc}") from exc
+    if not zone:
+        raise ValueError("empty zone")
+    if level not in LEVELS:
+        raise ValueError(f"level must be one of {sorted(LEVELS)}")
+    return event
+
+
+def store_event(event):
+    image = random.choice(images) if event["level"] == "HIGH" and images else None
+    with closing(get_db()) as conn:
+        conn.execute(
+            """INSERT INTO events(zone,motion,light,distance,sound,threat,level,image)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (event["zone"], event["motion"], event["light"], event["distance"],
+             event["sound"], event["threat"], event["level"], image),
+        )
+        conn.commit()
+
+
+def on_connect(client, userdata, flags, rc, *extra):
+    # Works with paho-mqtt 1.x (rc) and 2.x (reason_code, properties).
+    if getattr(rc, "is_failure", False) or (isinstance(rc, int) and rc != 0):
+        log.error("MQTT connection refused: %s", rc)
+        return
+    log.info("Connected to MQTT broker %s:%s, subscribing to %s", BROKER, BROKER_PORT, TOPIC)
+    client.subscribe(TOPIC)  # re-subscribe on every (re)connect
+
 
 def on_message(client, userdata, msg):
+    try:
+        store_event(parse_event(msg.payload))
+    except ValueError as exc:
+        log.warning("Ignoring bad message on %s: %s", msg.topic, exc)
+    except Exception:  # never let one message kill the MQTT thread
+        log.exception("Failed to store event")
 
-    data=json.loads(msg.payload.decode())
-
-    zone=data["zone"]
-    motion=data["motion"]
-    light=data["light"]
-    distance=data["distance"]
-    sound=data["sound"]
-    threat=data["threat"]
-    level=data["level"]
-
-    image=None
-
-    if level=="HIGH":
-        image=random.choice(images)
-
-    cur.execute("""
-    INSERT INTO events(zone,motion,light,distance,sound,threat,level,image)
-    VALUES(?,?,?,?,?,?,?,?)
-    """,(zone,motion,light,distance,sound,threat,level,image))
-
-    conn.commit()
 
 def start_mqtt():
+    if hasattr(mqtt, "CallbackAPIVersion"):  # paho-mqtt >= 2.0
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
+    else:
+        client = mqtt.Client()
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    client.on_connect = on_connect
+    client.on_message = on_message
+    client.reconnect_delay_set(min_delay=1, max_delay=60)
+    # retry_first_connection keeps retrying if the broker is unreachable at startup.
+    client.connect_async(BROKER, BROKER_PORT, 60)
+    client.loop_forever(retry_first_connection=True)
 
-    client=mqtt.Client()
 
-    client.on_connect=on_connect
-    client.on_message=on_message
-
-    client.connect(BROKER,1883,60)
-
-    client.loop_forever()
+_mqtt_started = False
+_mqtt_lock = threading.Lock()
 
 
-def detect_anomalies():
+def start_background():
+    """Start the MQTT subscriber thread once per process."""
+    global _mqtt_started
+    with _mqtt_lock:
+        if _mqtt_started or not ENABLE_MQTT:
+            return
+        _mqtt_started = True
+    threading.Thread(target=start_mqtt, name="mqtt", daemon=True).start()
 
-    cur.execute("""
-    SELECT zone,COUNT(*)
-    FROM events
-    WHERE timestamp >= datetime('now','-10 minutes')
-    GROUP BY zone
-    """)
 
-    recent=dict(cur.fetchall())
+def detect_anomalies(conn):
+    recent = dict(conn.execute(
+        """SELECT zone, COUNT(*) FROM events
+           WHERE timestamp >= datetime('now', ?)
+           GROUP BY zone""",
+        (f"-{ANOMALY_WINDOW_MIN} minutes",),
+    ).fetchall())
+    total = dict(conn.execute("SELECT zone, COUNT(*) FROM events GROUP BY zone").fetchall())
 
-    cur.execute("""
-    SELECT zone,COUNT(*)
-    FROM events
-    GROUP BY zone
-    """)
-
-    total=dict(cur.fetchall())
-
-    anomalies=[]
-
-    for zone,rcount in recent.items():
-
-        hcount=total.get(zone,0)
-
-        if rcount>=3 and rcount>(hcount*0.3):
-
-            if zone in ZONE_COORDS:
-
-                x,y=ZONE_COORDS[zone]
-
-                anomalies.append({
-                    "zone":zone,
-                    "x":x,
-                    "y":y,
-                    "count":rcount
-                })
-
+    anomalies = []
+    for zone, rcount in recent.items():
+        if rcount >= ANOMALY_MIN_EVENTS and rcount > total.get(zone, 0) * ANOMALY_SHARE:
+            pos = pct(zone)
+            if pos:
+                anomalies.append({"zone": zone, "x": pos[0], "y": pos[1], "count": rcount})
     return anomalies
 
 
 @app.route("/")
 def dashboard():
+    with closing(get_db()) as conn:
+        rows = conn.execute(
+            """SELECT timestamp, zone, threat, level, image
+               FROM events ORDER BY id DESC LIMIT 50"""
+        ).fetchall()
 
-    cur.execute("""
-    SELECT timestamp,zone,threat,level,image
-    FROM events
-    ORDER BY id DESC
-    LIMIT 50
-    """)
+        heat_rows = conn.execute("SELECT zone, COUNT(*) FROM events GROUP BY zone").fetchall()
+        stats = conn.execute(
+            """SELECT zone, COUNT(*) FROM events
+               GROUP BY zone ORDER BY COUNT(*) DESC, zone LIMIT 5"""
+        ).fetchall()
+        alert_count = conn.execute(
+            """SELECT COUNT(*) FROM events
+               WHERE level='HIGH' AND timestamp >= datetime('now', ?)""",
+            (f"-{ALERT_WINDOW_SEC} seconds",),
+        ).fetchone()[0]
+        anomalies = detect_anomalies(conn)
 
-    rows=cur.fetchall()
+    markers = []
+    for _, zone, _, level, _ in rows:
+        pos = pct(zone)
+        if pos:
+            markers.append({"zone": zone, "x": pos[0], "y": pos[1], "level": level})
 
-    markers=[]
-    replay=[]
+    # Replay walks through recent events oldest -> newest.
+    replay = list(reversed(markers))
 
-    for r in rows:
-
-        zone=r[1]
-        level=r[3]
-
-        if zone in ZONE_COORDS:
-
-            x,y=ZONE_COORDS[zone]
-
-            markers.append({
-                "zone":zone,
-                "x":x,
-                "y":y,
-                "level":level
-            })
-
-            replay.append({
-                "zone":zone,
-                "x":x,
-                "y":y,
-                "level":level
-            })
-
-    cur.execute("""
-    SELECT zone,COUNT(*)
-    FROM events
-    GROUP BY zone
-    """)
-
-    heat=cur.fetchall()
-
-    heatmap=[]
-
-    for h in heat:
-
-        zone=h[0]
-        count=h[1]
-
-        if zone in ZONE_COORDS:
-
-            x,y=ZONE_COORDS[zone]
-
+    max_count = max((c for _, c in heat_rows), default=1)
+    heatmap = []
+    for zone, count in heat_rows:
+        pos = pct(zone)
+        if pos:
+            # Diameter as % of map width, scaled by relative activity.
             heatmap.append({
-                "zone":zone,
-                "x":x,
-                "y":y,
-                "count":count
+                "zone": zone, "x": pos[0], "y": pos[1], "count": count,
+                "size": round(2 + 6 * count / max_count, 2),
             })
-
-    cur.execute("""
-    SELECT zone,COUNT(*)
-    FROM events
-    GROUP BY zone
-    ORDER BY COUNT(*) DESC
-    LIMIT 5
-    """)
-
-    stats=cur.fetchall()
-
-    zones=[s[0] for s in stats]
-    counts=[s[1] for s in stats]
-
-    anomalies=detect_anomalies()
 
     return render_template(
         "dashboard.html",
         events=rows,
         markers=markers,
-        zones=zones,
-        counts=counts,
+        zones=[s[0] for s in stats],
+        counts=[s[1] for s in stats],
         replay=replay,
         heatmap=heatmap,
-        anomalies=anomalies
+        anomalies=anomalies,
+        alert=alert_count > 0,
+        map_aspect=round(MAP_HEIGHT / MAP_WIDTH * 100, 2),
     )
 
+
+@app.route("/evidence/<path:filename>")
+def evidence(filename):
+    if filename not in images:
+        abort(404)
+    return send_from_directory(IMAGES_DIR, filename)
+
+
+@app.route("/healthz")
+def healthz():
+    with closing(get_db()) as conn:
+        n = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    return jsonify(status="ok", events=n, mqtt=_mqtt_started)
+
+
+# Runs on import so it also works under gunicorn (`gunicorn app:app`).
 init_db()
+start_background()
 
-mqtt_thread=threading.Thread(target=start_mqtt)
-mqtt_thread.daemon=True
-mqtt_thread.start()
-
-app.run(host="0.0.0.0",port=10000)
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))
